@@ -1,1 +1,11 @@
-PyMuPDF==1.26.6
+PyMuPDF>=1.23.0
+reportlab>=4.0.0
+Pillow>=10.0.0
+
+# API-based dependencies (much lighter than local Nougat)
+anthropic>=0.18.0
+python-dotenv>=1.0.0
+requests>=2.31.0
+
+# Optional: for Replicate API support
+# replicate>=0.15.0

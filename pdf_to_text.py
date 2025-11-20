@@ -8,7 +8,14 @@ and generates a Kindle-optimized PDF with larger text and better spacing.
 import sys
 import os
 import re
+import io
 import fitz  # PyMuPDF
+from PIL import Image as PILImage
+
+# Import Nougat pipeline modules
+import nougat_processor
+import claude_formatter
+import figure_matcher
 
 
 class TextBlock:
@@ -42,26 +49,83 @@ class TextBlock:
         return f"TextBlock(x={self.x0:.1f}-{self.x1:.1f}, y={self.y0:.1f}-{self.y1:.1f}, text='{self.text[:30]}...')"
 
 
+class ImageBlock(TextBlock):
+    """Represents an image block with extraction data."""
+
+    def __init__(self, x0, y0, x1, y1, xref, block_type=1):
+        super().__init__(x0, y0, x1, y1, "", block_type)
+        self.xref = xref  # PyMuPDF image reference number
+        self.image_data = None  # Will store extracted/optimized image bytes
+        self.caption = None  # Will store associated caption text
+        self.image_type = None  # 'figure', 'equation', or 'other'
+
+    def extract_image(self, doc):
+        """
+        Extract image from PDF at original quality.
+
+        Args:
+            doc: PyMuPDF document object
+
+        Returns:
+            dict: Image data dictionary with 'image' (bytes), 'ext' (format), dimensions
+        """
+        try:
+            img_dict = doc.extract_image(self.xref)
+            self.image_data = img_dict["image"]
+            return img_dict
+        except Exception as e:
+            print(f"Warning: Failed to extract image {self.xref}: {e}")
+            return None
+
+    def __repr__(self):
+        img_type = self.image_type or 'unknown'
+        return f"ImageBlock(x={self.x0:.1f}-{self.x1:.1f}, y={self.y0:.1f}-{self.y1:.1f}, type={img_type})"
+
+
 def extract_blocks(page):
     """
-    Extract text blocks with position data from a PDF page.
+    Extract both text and image blocks with position data from a PDF page.
 
     Args:
         page: PyMuPDF page object
 
     Returns:
-        list[TextBlock]: List of text blocks with position information
+        list: List of TextBlock and ImageBlock objects with position information
     """
     blocks = []
-    # get_text("blocks") returns list of tuples: (x0, y0, x1, y1, "text", block_no, block_type)
-    # block_type: 0 = text, 1 = image
-    raw_blocks = page.get_text("blocks")
 
-    for block in raw_blocks:
-        x0, y0, x1, y1, text, block_no, block_type = block
-        # Only process text blocks (type 0)
-        if block_type == 0 and text.strip():
-            blocks.append(TextBlock(x0, y0, x1, y1, text, block_type))
+    # Use get_text("dict") for richer metadata including images
+    page_dict = page.get_text("dict")
+
+    # Also get image list to map xref numbers
+    image_list = page.get_images()
+    image_xrefs = {img[7]: img[0] for img in image_list}  # bbox hash -> xref mapping
+
+    for block in page_dict["blocks"]:
+        bbox = block["bbox"]  # (x0, y0, x1, y1)
+
+        if block["type"] == 0:  # Text block
+            # Extract text from lines and spans
+            text_parts = []
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    text_parts.append(span.get("text", ""))
+
+            text = " ".join(text_parts)
+            if text.strip():
+                blocks.append(TextBlock(
+                    bbox[0], bbox[1], bbox[2], bbox[3],
+                    text, block_type=0
+                ))
+
+        elif block["type"] == 1:  # Image block
+            # Get image xref from the block's image reference
+            xref = block.get("image", None)
+            if xref is not None:
+                blocks.append(ImageBlock(
+                    bbox[0], bbox[1], bbox[2], bbox[3],
+                    xref, block_type=1
+                ))
 
     return blocks
 
@@ -205,6 +269,129 @@ def sort_blocks_by_reading_order(blocks, column_assignments):
     return sorted_blocks
 
 
+def is_likely_figure(img_block, page_width, page_height):
+    """
+    Determine if an image block is likely a figure (vs decorative element).
+
+    Args:
+        img_block (ImageBlock): Image block to evaluate
+        page_width (float): Width of the page
+        page_height (float): Height of the page
+
+    Returns:
+        bool: True if likely a figure, False otherwise
+    """
+    # Size filters
+    min_size = 50  # pixels - too small likely icon/decoration
+    if img_block.width < min_size or img_block.height < min_size:
+        return False
+
+    # Aspect ratio filter - extreme ratios likely banners/decorations
+    aspect_ratio = img_block.width / img_block.height if img_block.height > 0 else 0
+    if aspect_ratio > 5 or aspect_ratio < 0.2:
+        return False
+
+    # Relative size filter - must be at least 2% of page area
+    area_ratio = (img_block.width * img_block.height) / (page_width * page_height)
+    if area_ratio < 0.02:
+        return False
+
+    # Position filter - avoid header/footer regions (top/bottom 10%)
+    center_y = img_block.center_y
+    if center_y < page_height * 0.1 or center_y > page_height * 0.9:
+        return False
+
+    return True
+
+
+def is_likely_equation(img_block, text_blocks):
+    """
+    Determine if an image block is likely an equation.
+
+    Equations tend to be:
+    - Wide and short (high aspect ratio)
+    - Positioned inline with text
+    - Relatively small in height
+
+    Args:
+        img_block (ImageBlock): Image block to evaluate
+        text_blocks (list): List of text blocks for context
+
+    Returns:
+        bool: True if likely an equation, False otherwise
+    """
+    # Equations tend to be wide and short
+    aspect_ratio = img_block.width / img_block.height if img_block.height > 0 else 0
+    if not (1.5 < aspect_ratio < 10):
+        return False
+
+    # Equations are usually not very tall (inline with text)
+    if img_block.height > 100:  # Tall images likely figures, not equations
+        return False
+
+    # Check if positioned inline with text (similar y-position to nearby text)
+    for text_block in text_blocks:
+        # Check vertical alignment - within 20 pixels suggests inline
+        if abs(text_block.center_y - img_block.center_y) < 20:
+            return True
+
+    # If aspect ratio is extreme (very wide), still might be equation
+    if aspect_ratio > 4:
+        return True
+
+    return False
+
+
+def find_caption_for_image(img_block, text_blocks, search_distance=80):
+    """
+    Search for a caption near an image block.
+
+    Captions typically appear below (or sometimes above) figures and start
+    with keywords like "Figure", "Fig.", "Table", "Equation", etc.
+
+    Args:
+        img_block (ImageBlock): Image block to find caption for
+        text_blocks (list[TextBlock]): List of text blocks to search
+        search_distance (float): Maximum distance in pixels to search
+
+    Returns:
+        str or None: Caption text if found, None otherwise
+    """
+    caption_keywords = ['Figure', 'Fig.', 'Fig', 'TABLE', 'Table', 'Equation', 'Eq.']
+
+    candidates = []
+
+    for text_block in text_blocks:
+        # Calculate vertical distance (below or above image)
+        # Positive means text is below image
+        vertical_dist = text_block.y0 - img_block.y1
+
+        # Also check if above (negative distance)
+        if vertical_dist < -search_distance:
+            continue  # Too far above
+        if vertical_dist > search_distance:
+            continue  # Too far below
+
+        # Check horizontal alignment - caption should overlap or be close
+        horizontal_overlap = min(img_block.x1, text_block.x1) - max(img_block.x0, text_block.x0)
+        if horizontal_overlap < 0 and abs(horizontal_overlap) > 50:
+            continue  # Too far horizontally
+
+        # Check for caption keywords
+        text = text_block.text.strip()
+        for keyword in caption_keywords:
+            if text.startswith(keyword):
+                candidates.append((abs(vertical_dist), text_block.text))
+                break
+
+    # Return the closest caption if any found
+    if candidates:
+        candidates.sort(key=lambda x: x[0])  # Sort by distance
+        return candidates[0][1]
+
+    return None
+
+
 def format_for_kindle(text):
     """
     Clean and format extracted text for optimal Kindle reading.
@@ -282,25 +469,68 @@ def format_for_kindle(text):
     return result
 
 
-def generate_kindle_pdf(text, output_path, metadata=None):
+def process_image_for_kindle(img_bytes, img_ext, is_equation=False, max_width_px=1200):
     """
-    Generate a Kindle-optimized PDF from extracted text.
+    Process image for Kindle display using k2pdfopt philosophy:
+    - Preserve quality (minimal compression)
+    - Scale to fit Kindle screen width
+    - Use high quality for equations
 
     Args:
-        text (str): Formatted text from pdf_to_text()
+        img_bytes (bytes): Image data
+        img_ext (str): Image format extension ('png', 'jpeg', etc.)
+        is_equation (bool): True if this is an equation (use higher quality)
+        max_width_px (int): Maximum width in pixels (default 1200 for 4" width at 300dpi)
+
+    Returns:
+        bytes: Processed image data
+    """
+    try:
+        img = PILImage.open(io.BytesIO(img_bytes))
+
+        # Preserve aspect ratio while fitting to width
+        if img.width > max_width_px:
+            aspect = img.height / img.width
+            new_height = int(max_width_px * aspect)
+            # Use LANCZOS for high-quality downsampling
+            img = img.resize((max_width_px, new_height), PILImage.LANCZOS)
+
+        # Save with high quality
+        output = io.BytesIO()
+        if img_ext.lower() in ['jpeg', 'jpg']:
+            # High quality JPEG (85% for figures, 90% for equations)
+            quality = 90 if is_equation else 85
+            img.save(output, format='JPEG', quality=quality, optimize=True)
+        else:
+            # PNG for diagrams/equations - preserves crisp lines
+            img.save(output, format='PNG', optimize=True)
+
+        return output.getvalue()
+    except Exception as e:
+        print(f"Warning: Failed to process image: {e}")
+        return img_bytes  # Return original if processing fails
+
+
+def generate_kindle_pdf(elements, output_path, metadata=None):
+    """
+    Generate a Kindle-optimized PDF from extracted text and images.
+
+    Args:
+        elements (list): List of tuples ('text', text_str) or ('image', img_data_dict)
         output_path (str): Path to save the output PDF
         metadata (dict): Optional metadata (title, author, subject)
     """
     from reportlab.lib.pagesizes import inch
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.enums import TA_CENTER
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, KeepTogether
     from reportlab.lib.units import inch
 
     # Page setup for Kindle Paperwhite (4.5" x 6.5")
     page_width = 4.5 * inch
     page_height = 6.5 * inch
     margin = 0.4 * inch
+    available_width = page_width - (2 * margin)  # 3.7 inches
 
     # Create PDF document
     doc = SimpleDocTemplate(
@@ -345,58 +575,210 @@ def generate_kindle_pdf(text, output_path, metadata=None):
         alignment=TA_CENTER,
     )
 
+    # Caption style - italic, centered, smaller
+    caption_style = ParagraphStyle(
+        'FigureCaption',
+        parent=styles['Normal'],
+        fontName='Times-Italic',
+        fontSize=11,
+        leading=14,
+        spaceBefore=6,
+        spaceAfter=12,
+        alignment=TA_CENTER,
+    )
+
     # Build content
     story = []
 
-    # Parse text into paragraphs
-    lines = text.split('\n')
-    current_paragraph = []
+    for elem_type, elem_data in elements:
+        if elem_type == 'text':
+            # Parse text into paragraphs
+            lines = elem_data.split('\n')
+            current_paragraph = []
 
-    for line in lines:
-        line = line.strip()
+            for line in lines:
+                line = line.strip()
 
-        # Check if it's a page marker
-        if line.startswith('---') and 'Page' in line:
-            # Add any accumulated paragraph first
+                # Check if it's a page marker
+                if line.startswith('---') and 'Page' in line:
+                    # Add any accumulated paragraph first
+                    if current_paragraph:
+                        para_text = ' '.join(current_paragraph)
+                        if para_text:
+                            story.append(Paragraph(para_text, body_style))
+                        current_paragraph = []
+
+                    # Add page marker with styling
+                    story.append(Paragraph(line, marker_style))
+                    continue
+
+                # Skip debug lines
+                if line.startswith('[DEBUG]'):
+                    continue
+
+                # Empty line indicates paragraph break
+                if not line:
+                    if current_paragraph:
+                        para_text = ' '.join(current_paragraph)
+                        if para_text:
+                            story.append(Paragraph(para_text, body_style))
+                        current_paragraph = []
+                    continue
+
+                # Accumulate lines into paragraph
+                current_paragraph.append(line)
+
+            # Add final paragraph if any
             if current_paragraph:
                 para_text = ' '.join(current_paragraph)
                 if para_text:
                     story.append(Paragraph(para_text, body_style))
-                current_paragraph = []
 
-            # Add page marker with styling
-            story.append(Paragraph(line, marker_style))
-            continue
+        elif elem_type == 'image':
+            # Add image with optional caption
+            img_bytes = elem_data['bytes']
+            caption = elem_data.get('caption', None)
+            img_type = elem_data.get('type', 'figure')
 
-        # Skip debug lines
-        if line.startswith('[DEBUG]'):
-            continue
+            # Create image object with aspect ratio preservation
+            img_buffer = io.BytesIO(img_bytes)
+            img = Image(img_buffer)
 
-        # Empty line indicates paragraph break
-        if not line:
-            if current_paragraph:
-                para_text = ' '.join(current_paragraph)
-                if para_text:
-                    story.append(Paragraph(para_text, body_style))
-                current_paragraph = []
-            continue
+            # Get image dimensions
+            img_width, img_height = img.imageWidth, img.imageHeight
 
-        # Accumulate lines into paragraph
-        current_paragraph.append(line)
+            # Scale to fit available width while preserving aspect ratio
+            if img_width > 0:
+                aspect = img_height / img_width
+                # For equations, use slightly smaller width to inline better
+                if img_type == 'equation':
+                    target_width = min(available_width * 0.9, img_width)
+                else:
+                    target_width = available_width
 
-    # Add final paragraph if any
-    if current_paragraph:
-        para_text = ' '.join(current_paragraph)
-        if para_text:
-            story.append(Paragraph(para_text, body_style))
+                img.drawWidth = target_width
+                img.drawHeight = target_width * aspect
+            else:
+                img.drawWidth = available_width
+                img.drawHeight = 100  # fallback
+
+            # Build figure package with spacing and optional caption
+            fig_elements = [Spacer(1, 0.15 * inch), img]
+
+            if caption:
+                fig_elements.append(Spacer(1, 0.08 * inch))
+                fig_elements.append(Paragraph(caption, caption_style))
+
+            fig_elements.append(Spacer(1, 0.15 * inch))
+
+            # Keep figure and caption together
+            story.append(KeepTogether(fig_elements))
 
     # Build PDF
     doc.build(story)
 
 
+def process_pdf_to_kindle(pdf_path, output_path, debug=False):
+    """
+    Process PDF using Nougat + Claude API pipeline.
+    
+    Args:
+        pdf_path: Path to input PDF
+        output_path: Path to output Kindle PDF
+        debug: Enable debug output
+    """
+    
+    print(f"\n{'='*80}")
+    print("NOUGAT + CLAUDE API PIPELINE")
+    print(f"{'='*80}\n")
+    
+    # Step 1: Process with Nougat
+    print("Step 1/5: Processing PDF with Nougat...")
+    try:
+        nougat_data = nougat_processor.process_pdf_with_nougat(pdf_path)
+        print(f"  ✓ Extracted {len(nougat_data['text'])} characters")
+        print(f"  ✓ Found {len(nougat_data['figures'])} figures")
+    except Exception as e:
+        print(f"  ✗ Nougat processing failed: {e}")
+        if debug:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+    
+    # Step 2: Insert figure markers
+    print("\nStep 2/5: Inserting figure markers...")
+    try:
+        text_with_markers, marker_map = claude_formatter.insert_figure_markers(
+            nougat_data['text'],
+            nougat_data['figures']
+        )
+        print(f"  ✓ Inserted {len(marker_map)} figure markers")
+    except Exception as e:
+        print(f"  ✗ Marker insertion failed: {e}")
+        if debug:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+    
+    # Step 3: Format with Claude API
+    print("\nStep 3/5: Reformatting text with Claude API...")
+    print("  (This may take a minute for long documents)")
+    try:
+        formatted_text = claude_formatter.format_text_for_kindle(text_with_markers)
+        print(f"  ✓ Text reformatted ({len(formatted_text)} characters)")
+    except Exception as e:
+        print(f"  ✗ Claude API formatting failed: {e}")
+        print("\n  Make sure ANTHROPIC_API_KEY is set in your environment")
+        print("  You can set it with: export ANTHROPIC_API_KEY=your_key_here")
+        if debug:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+    
+    # Step 4: Match figures to markers
+    print("\nStep 4/5: Matching figures to markers...")
+    try:
+        matched_figures = figure_matcher.match_figures_to_markers(
+            formatted_text,
+            nougat_data['figures']
+        )
+        print(f"  ✓ Matched {len(matched_figures)} figures")
+    except Exception as e:
+        print(f"  ✗ Figure matching failed: {e}")
+        if debug:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+    
+    # Step 5: Generate PDF
+    print("\nStep 5/5: Generating Kindle-optimized PDF...")
+    try:
+        # Extract metadata from filename
+        title = os.path.basename(os.path.splitext(pdf_path)[0]).replace('_', ' ').replace('-', ' ')
+        metadata = {'title': title}
+        
+        figure_matcher.generate_kindle_pdf_with_figures(
+            formatted_text,
+            matched_figures,
+            output_path,
+            metadata
+        )
+        print(f"  ✓ PDF generated: {output_path}")
+    except Exception as e:
+        print(f"  ✗ PDF generation failed: {e}")
+        if debug:
+            import traceback
+            traceback.print_exc()
+        sys.exit(1)
+    
+    print(f"\n{'='*80}")
+    print("PIPELINE COMPLETE")
+    print(f"{'='*80}\n")
+
+
 def pdf_to_text(pdf_path, debug=False, format_output=True):
     """
-    Extract text from a PDF file with position-aware block extraction.
+    Extract text and images from a PDF file with position-aware block extraction.
 
     Args:
         pdf_path (str): Path to the PDF file
@@ -404,38 +786,81 @@ def pdf_to_text(pdf_path, debug=False, format_output=True):
         format_output (bool): If True, apply Kindle-optimized formatting
 
     Returns:
-        str: Extracted text from all pages
+        list: List of tuples ('text', text_str) or ('image', img_data_dict)
     """
     try:
         # Open the PDF file
         doc = fitz.open(pdf_path)
 
-        # Extract text from all pages
-        text = ""
+        # Collect elements (text and images) for PDF generation
+        elements = []
+        debug_text = ""  # Separate debug output
+
         for page_num in range(len(doc)):
             page = doc[page_num]
-            text += f"\n--- Page {page_num + 1} ---\n"
+            page_marker = f"\n--- Page {page_num + 1} ---\n"
 
             # Get page dimensions
             page_rect = page.rect
             page_width = page_rect.width
             page_height = page_rect.height
 
-            # Extract blocks with position data
-            blocks = extract_blocks(page)
+            # Extract blocks with position data (includes text and images)
+            all_blocks = extract_blocks(page)
 
-            if not blocks:
+            if not all_blocks:
+                elements.append(('text', page_marker))
                 continue
 
-            # Classify blocks into header, footer, body, outliers
-            classified = classify_blocks(blocks, page_height, page_width)
+            # Separate text blocks and image blocks
+            text_blocks = [b for b in all_blocks if isinstance(b, TextBlock) and not isinstance(b, ImageBlock)]
+            image_blocks = [b for b in all_blocks if isinstance(b, ImageBlock)]
+
+            # Classify text blocks into header, footer, body, outliers
+            classified = classify_blocks(text_blocks, page_height, page_width)
 
             if debug:
-                text += f"\n[DEBUG] Page dimensions: {page_width:.1f} x {page_height:.1f}\n"
-                text += f"[DEBUG] Headers: {len(classified['header'])}, "
-                text += f"Body: {len(classified['body'])}, "
-                text += f"Footers: {len(classified['footer'])}, "
-                text += f"Outliers: {len(classified['outliers'])}\n"
+                debug_text += f"\n[DEBUG] Page {page_num + 1} dimensions: {page_width:.1f} x {page_height:.1f}\n"
+                debug_text += f"[DEBUG] Headers: {len(classified['header'])}, "
+                debug_text += f"Body: {len(classified['body'])}, "
+                debug_text += f"Footers: {len(classified['footer'])}, "
+                debug_text += f"Outliers: {len(classified['outliers'])}\n"
+                debug_text += f"[DEBUG] Images found: {len(image_blocks)}\n"
+
+            # Process and classify images
+            figures_and_equations = []
+            for img_block in image_blocks:
+                # Check if it's a likely figure
+                if is_likely_figure(img_block, page_width, page_height):
+                    # Classify as equation or figure
+                    if is_likely_equation(img_block, text_blocks):
+                        img_block.image_type = 'equation'
+                    else:
+                        img_block.image_type = 'figure'
+
+                    # Find caption
+                    img_block.caption = find_caption_for_image(img_block, text_blocks)
+
+                    # Extract image data
+                    img_dict = img_block.extract_image(doc)
+                    if img_dict:
+                        # Process image for Kindle
+                        is_eq = (img_block.image_type == 'equation')
+                        processed_img = process_image_for_kindle(
+                            img_dict['image'],
+                            img_dict['ext'],
+                            is_equation=is_eq
+                        )
+
+                        img_block.image_data = processed_img
+                        figures_and_equations.append(img_block)
+
+                        if debug:
+                            debug_text += f"[DEBUG]   - {img_block.image_type}: {img_block.width:.1f}x{img_block.height:.1f} "
+                            if img_block.caption:
+                                debug_text += f"Caption: {img_block.caption[:50]}...\n"
+                            else:
+                                debug_text += "No caption\n"
 
             # Process body text with column detection
             body_blocks = classified['body']
@@ -447,48 +872,87 @@ def pdf_to_text(pdf_path, debug=False, format_output=True):
 
                 if debug:
                     num_columns = len(set(column_assignments))
-                    text += f"[DEBUG] Detected {num_columns} column(s) in body text\n\n"
+                    debug_text += f"[DEBUG] Detected {num_columns} column(s) in body text\n\n"
             else:
                 sorted_body = []
 
-            # Output in reading order: headers → body → footers
+            # Combine text and images in reading order
+            page_text = page_marker
+
             # Headers first
             for block in classified['header']:
-                text += block.text + "\n"
+                page_text += block.text + "\n"
 
-            if classified['header'] and sorted_body:
-                text += "\n"  # Separator between header and body
+            if classified['header'] and (sorted_body or figures_and_equations):
+                page_text += "\n"
 
-            # Body text (with proper column ordering)
-            for block in sorted_body:
-                text += block.text + "\n"
+            # Merge body text and images by position
+            all_content = sorted_body + figures_and_equations
+            all_content.sort(key=lambda b: (b.y0, b.x0))  # Sort by position
 
+            current_text = ""
+            for block in all_content:
+                if isinstance(block, ImageBlock):
+                    # Flush accumulated text before image
+                    if current_text.strip():
+                        elements.append(('text', current_text))
+                        current_text = ""
+
+                    # Add image element
+                    elements.append(('image', {
+                        'bytes': block.image_data,
+                        'caption': block.caption,
+                        'type': block.image_type
+                    }))
+                else:
+                    # Accumulate text
+                    current_text += block.text + "\n"
+
+            # Flush remaining text
+            if current_text.strip():
+                page_text += current_text
+
+            # Add footers
             if sorted_body and classified['footer']:
-                text += "\n"  # Separator between body and footer
-
-            # Footers last
+                page_text += "\n"
             for block in classified['footer']:
-                text += block.text + "\n"
+                page_text += block.text + "\n"
+
+            # Add page text if any
+            if page_text.strip():
+                elements.append(('text', page_text))
 
             # Optionally include outliers in debug mode
             if debug and classified['outliers']:
-                text += "\n[DEBUG] Outliers (likely page numbers/margin notes):\n"
+                debug_text += "\n[DEBUG] Outliers (likely page numbers/margin notes):\n"
                 for block in classified['outliers']:
-                    text += f"  {block.text}\n"
+                    debug_text += f"  {block.text}\n"
 
         doc.close()
 
-        # Apply Kindle-optimized formatting if requested
-        if format_output and not debug:
-            text = format_for_kindle(text)
+        # Print debug info if requested
+        if debug:
+            print(debug_text)
 
-        return text
+        # Apply Kindle-optimized formatting to text elements if requested
+        if format_output and not debug:
+            formatted_elements = []
+            for elem_type, elem_data in elements:
+                if elem_type == 'text':
+                    formatted_elements.append(('text', format_for_kindle(elem_data)))
+                else:
+                    formatted_elements.append((elem_type, elem_data))
+            return formatted_elements
+
+        return elements
 
     except FileNotFoundError:
         print(f"Error: File '{pdf_path}' not found.", file=sys.stderr)
         sys.exit(1)
     except Exception as e:
         print(f"Error processing PDF: {str(e)}", file=sys.stderr)
+        import traceback
+        traceback.print_exc()
         sys.exit(1)
 
 
@@ -496,7 +960,7 @@ def main():
     """Main entry point for the script."""
     if len(sys.argv) < 2:
         print("Usage: python pdf_to_text.py <path_to_pdf> [--debug]", file=sys.stderr)
-        print("  --debug: Show debug information about block detection", file=sys.stderr)
+        print("  --debug: Show debug information about processing pipeline", file=sys.stderr)
         print("  Output: Creates <input>_kindle.pdf optimized for Kindle Paperwhite", file=sys.stderr)
         sys.exit(1)
 
@@ -506,33 +970,9 @@ def main():
     # Generate output filename: input.pdf -> input_kindle.pdf
     base_name = os.path.splitext(pdf_path)[0]
     output_path = f"{base_name}_kindle.pdf"
-
-    # Extract metadata from filename
-    title = os.path.basename(base_name).replace('_', ' ').replace('-', ' ')
-    metadata = {'title': title}
-
-    # Extract text from PDF
-    print(f"Extracting text from: {pdf_path}")
-    text = pdf_to_text(pdf_path, debug=debug, format_output=True)
-
-    # If debug mode, print text to stdout for inspection
-    if debug:
-        print("\n" + "="*80)
-        print("EXTRACTED TEXT:")
-        print("="*80)
-        print(text)
-        print("="*80 + "\n")
-
-    # Generate Kindle-optimized PDF
-    print(f"Generating Kindle-optimized PDF: {output_path}")
-    try:
-        generate_kindle_pdf(text, output_path, metadata=metadata)
-        print(f"✓ Successfully created: {output_path}")
-    except Exception as e:
-        print(f"Error generating PDF: {str(e)}", file=sys.stderr)
-        import traceback
-        traceback.print_exc()
-        sys.exit(1)
+    
+    # Process with Nougat + Claude API pipeline
+    process_pdf_to_kindle(pdf_path, output_path, debug)
 
 
 if __name__ == "__main__":
