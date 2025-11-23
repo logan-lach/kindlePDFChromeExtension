@@ -2,11 +2,13 @@
 """
 Figure matching and document assembly module.
 Matches extracted figures to markers in formatted text and generates final Kindle PDF.
+Includes fallback detection methods for when ML detection fails.
 """
 
 import re
 import io
-from typing import Dict, List, Tuple
+import fitz  # PyMuPDF
+from typing import Dict, List, Tuple, Optional
 from difflib import SequenceMatcher
 from reportlab.lib.pagesizes import inch
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -187,6 +189,283 @@ def process_image_for_kindle(img_bytes: bytes, max_width_px: int = 1200) -> byte
     except Exception as e:
         print(f"Warning: Failed to process image: {e}")
         return img_bytes
+
+
+# ============================================================================
+# Fallback Detection Methods
+# ============================================================================
+
+def detect_by_caption(page: fitz.Page, 
+                     caption_patterns: Optional[List[str]] = None) -> List[Dict]:
+    """
+    Detect figures/tables by searching for caption text patterns.
+    
+    Args:
+        page: PyMuPDF page object
+        caption_patterns: Custom regex patterns (uses defaults if None)
+    
+    Returns:
+        List of detection dictionaries
+    """
+    if caption_patterns is None:
+        caption_patterns = [
+            r'(Figure|Fig\.)\s+(\d+)[:\.]',
+            r'(Table|Tbl\.)\s+(\d+)[:\.]',
+            r'(Equation|Eq\.)\s+(\d+)[:\.]'
+        ]
+    
+    detections = []
+    text_dict = page.get_text("dict")
+    page_height = page.rect.height
+    page_width = page.rect.width
+    
+    # Search for caption text
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:  # Skip non-text blocks
+            continue
+        
+        for line in block.get("lines", []):
+            line_text = ""
+            line_bbox = line.get("bbox", [0, 0, 0, 0])
+            
+            # Concatenate span text
+            for span in line.get("spans", []):
+                line_text += span.get("text", "")
+            
+            # Check if line matches caption pattern
+            for pattern in caption_patterns:
+                match = re.search(pattern, line_text, re.IGNORECASE)
+                if match:
+                    # Found a caption, search for figure above or below
+                    caption_type = match.group(1).lower()
+                    if 'fig' in caption_type:
+                        fig_type = 'figure'
+                    elif 'table' in caption_type or 'tbl' in caption_type:
+                        fig_type = 'table'
+                    else:
+                        fig_type = 'equation'
+                    
+                    # Search for non-text region near caption
+                    search_bbox = _find_figure_near_caption(page, line_bbox, page_height)
+                    
+                    if search_bbox:
+                        detections.append({
+                            'type': fig_type,
+                            'bbox': search_bbox,
+                            'confidence': 0.6,  # Lower confidence for fallback method
+                            'area': int((search_bbox[2] - search_bbox[0]) * (search_bbox[3] - search_bbox[1])),
+                            'caption': line_text.strip(),
+                            'method': 'caption'
+                        })
+    
+    return detections
+
+
+def _find_figure_near_caption(page: fitz.Page, 
+                              caption_bbox: List[float],
+                              page_height: float,
+                              search_distance: float = 200) -> Optional[List[float]]:
+    """
+    Find figure region near a caption by looking for low-text-density areas.
+    
+    Args:
+        page: PyMuPDF page object
+        caption_bbox: Bounding box of caption text [x0, y0, x1, y1]
+        page_height: Height of page
+        search_distance: Distance to search above caption
+    
+    Returns:
+        Bounding box of figure if found, None otherwise
+    """
+    x0, y0, x1, y1 = caption_bbox
+    
+    # Search above caption (most common)
+    search_rect = fitz.Rect(
+        max(0, x0 - 50),
+        max(0, y1 - search_distance),
+        min(page.rect.width, x1 + 50),
+        y0
+    )
+    
+    # Get all blocks in search area
+    text_blocks = page.get_text("blocks", clip=search_rect)
+    
+    # Find largest gap (likely the figure)
+    if len(text_blocks) >= 2:
+        # Sort by y position
+        text_blocks = sorted(text_blocks, key=lambda b: b[1])
+        
+        # Find largest vertical gap
+        max_gap = 0
+        gap_start = None
+        gap_end = None
+        
+        for i in range(len(text_blocks) - 1):
+            gap = text_blocks[i+1][1] - text_blocks[i][3]  # y0 of next - y1 of current
+            if gap > max_gap and gap > 30:  # Minimum gap threshold
+                max_gap = gap
+                gap_start = text_blocks[i][3]
+                gap_end = text_blocks[i+1][1]
+        
+        if gap_start and gap_end:
+            return [search_rect.x0, gap_start, search_rect.x1, gap_end]
+    
+    return None
+
+
+def detect_by_whitespace(page: fitz.Page, 
+                        min_area: int = 10000) -> List[Dict]:
+    """
+    Detect potential figures by finding large whitespace regions.
+    
+    Args:
+        page: PyMuPDF page object
+        min_area: Minimum area in pixels² for a region to be considered
+    
+    Returns:
+        List of detection dictionaries
+    """
+    detections = []
+    
+    # Get all text blocks
+    text_blocks = page.get_text("blocks")
+    page_rect = page.rect
+    
+    # Sort blocks by y position
+    text_blocks = sorted(text_blocks, key=lambda b: b[1])
+    
+    # Find vertical gaps between text blocks
+    for i in range(len(text_blocks) - 1):
+        current_block = text_blocks[i]
+        next_block = text_blocks[i + 1]
+        
+        # Calculate gap
+        gap_top = current_block[3]  # y1 of current block
+        gap_bottom = next_block[1]  # y0 of next block
+        gap_height = gap_bottom - gap_top
+        
+        # Check if gap is significant
+        if gap_height > 50:  # Minimum height threshold
+            # Use page width for gap width
+            gap_left = max(current_block[0], next_block[0]) - 20
+            gap_right = min(current_block[2], next_block[2]) + 20
+            gap_width = gap_right - gap_left
+            
+            area = gap_width * gap_height
+            
+            if area >= min_area:
+                detections.append({
+                    'type': 'figure',  # Default to figure
+                    'bbox': [gap_left, gap_top, gap_right, gap_bottom],
+                    'confidence': 0.5,  # Lower confidence for whitespace detection
+                    'area': int(area),
+                    'method': 'whitespace'
+                })
+    
+    return detections
+
+
+def combine_detection_methods(ml_results: List[Dict],
+                              caption_results: List[Dict],
+                              whitespace_results: List[Dict],
+                              iou_threshold: float = 0.5) -> List[Dict]:
+    """
+    Combine results from multiple detection methods, removing duplicates.
+    
+    Args:
+        ml_results: Detections from ML model (highest priority)
+        caption_results: Detections from caption search
+        whitespace_results: Detections from whitespace analysis
+        iou_threshold: IoU threshold for considering detections as duplicates
+    
+    Returns:
+        Combined list of detections
+    """
+    # Start with ML results (highest confidence)
+    combined = list(ml_results)
+    
+    # Add caption results that don't overlap with ML results
+    for caption_det in caption_results:
+        if not _overlaps_with_any(caption_det, combined, iou_threshold):
+            combined.append(caption_det)
+    
+    # Add whitespace results that don't overlap with existing results
+    for ws_det in whitespace_results:
+        if not _overlaps_with_any(ws_det, combined, iou_threshold):
+            combined.append(ws_det)
+    
+    # Sort by page position (top to bottom)
+    combined = sorted(combined, key=lambda d: d['bbox'][1])
+    
+    return combined
+
+
+def _overlaps_with_any(detection: Dict, 
+                      detection_list: List[Dict],
+                      iou_threshold: float) -> bool:
+    """
+    Check if a detection overlaps with any detection in a list.
+    
+    Args:
+        detection: Detection to check
+        detection_list: List of existing detections
+        iou_threshold: IoU threshold for overlap
+    
+    Returns:
+        True if overlaps with any detection
+    """
+    from ml_detector import PubLayNetDetector
+    
+    detector = PubLayNetDetector()
+    
+    for existing in detection_list:
+        iou = detector._calculate_iou(detection['bbox'], existing['bbox'])
+        if iou > iou_threshold:
+            return True
+    
+    return False
+
+
+def allow_manual_override(detections: List[Dict],
+                         user_adjustments: List[Dict]) -> List[Dict]:
+    """
+    Apply manual user adjustments to detections.
+    
+    Args:
+        detections: Original detections
+        user_adjustments: List of adjustments with format:
+            - {'action': 'add', 'detection': {...}}
+            - {'action': 'remove', 'id': '...'}
+            - {'action': 'modify', 'id': '...', 'changes': {...}}
+    
+    Returns:
+        Adjusted detections list
+    """
+    result = list(detections)
+    
+    for adjustment in user_adjustments:
+        action = adjustment.get('action')
+        
+        if action == 'add':
+            # Add new detection
+            result.append(adjustment['detection'])
+        
+        elif action == 'remove':
+            # Remove detection by ID
+            det_id = adjustment.get('id')
+            result = [d for d in result if d.get('id') != det_id]
+        
+        elif action == 'modify':
+            # Modify existing detection
+            det_id = adjustment.get('id')
+            changes = adjustment.get('changes', {})
+            
+            for i, det in enumerate(result):
+                if det.get('id') == det_id:
+                    result[i].update(changes)
+                    break
+    
+    return result
 
 
 if __name__ == "__main__":

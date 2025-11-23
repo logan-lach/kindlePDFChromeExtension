@@ -7,5 +7,18 @@ anthropic>=0.18.0
 python-dotenv>=1.0.0
 requests>=2.31.0
 
+# ML detection dependencies (CPU-only)
+torch>=2.0.0
+torchvision>=0.15.0
+opencv-python>=4.8.0
+imagehash>=4.3.1
+numpy>=1.24.0
+
+# Detectron2 (install separately after activating venv)
+# pip install 'git+https://github.com/facebookresearch/detectron2.git'
+
+# Optional: Only needed for deploying Nougat to Modal (not for running the app)
+# modal>=0.63.0
+
 # Optional: for Replicate API support
 # replicate>=0.15.0
