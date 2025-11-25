@@ -6,6 +6,8 @@ Orchestrates rendering, detection, and extraction of graphics.
 
 import os
 import io
+import json
+import argparse
 import fitz  # PyMuPDF
 import numpy as np
 from pathlib import Path
@@ -16,6 +18,144 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import multiprocessing
 
 from ml_detector import PubLayNetDetector
+
+
+def load_detections(json_path: str) -> Dict:
+    """
+    Load detection results from JSON file produced by ml_detector.py.
+
+    Args:
+        json_path: Path to detection JSON file
+
+    Returns:
+        Detection results dictionary
+    """
+    with open(json_path, 'r') as f:
+        return json.load(f)
+
+
+def extract_region_as_png_from_bbox(page: fitz.Page,
+                                     bbox: List[float],
+                                     extraction_dpi: int = 300) -> bytes:
+    """
+    Extract a region from a PDF page as a high-quality PNG.
+
+    Args:
+        page: PyMuPDF page object
+        bbox: [x0, y0, x1, y1] in PDF coordinates (72 DPI base)
+        extraction_dpi: Output resolution
+
+    Returns:
+        PNG image bytes
+    """
+    # Create clip rectangle from bbox
+    clip = fitz.Rect(bbox)
+
+    # Render at high DPI
+    zoom = extraction_dpi / 72.0
+    mat = fitz.Matrix(zoom, zoom)
+    pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
+
+    return pix.tobytes("png")
+
+
+def extract_figures_from_json(pdf_path: str,
+                               json_path: str,
+                               output_dir: str,
+                               extraction_dpi: int = 300) -> Dict:
+    """
+    Extract figures from PDF using pre-computed detection JSON.
+
+    Args:
+        pdf_path: Path to source PDF
+        json_path: Path to detection JSON from ml_detector.py
+        output_dir: Directory to save extracted figures
+        extraction_dpi: Resolution for extracted images
+
+    Returns:
+        Manifest dict with all extracted figures
+    """
+    # Load detections
+    detections = load_detections(json_path)
+
+    # Open PDF
+    doc = fitz.open(pdf_path)
+
+    # Create output directory
+    pdf_name = Path(pdf_path).stem
+    base_dir = Path(output_dir) / pdf_name
+    base_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"Extracting figures from: {pdf_path}")
+    print(f"Using detections from: {json_path}")
+    print(f"Output directory: {base_dir}")
+    print(f"Extraction DPI: {extraction_dpi}")
+
+    extracted = []
+
+    for page_data in detections['pages']:
+        page_num = page_data['page_number']
+
+        if not page_data['detections']:
+            continue
+
+        page = doc[page_num - 1]  # 0-indexed
+
+        # Create page directory
+        page_dir = base_dir / f"page_{page_num}"
+        page_dir.mkdir(exist_ok=True)
+
+        print(f"\nPage {page_num}: {len(page_data['detections'])} regions")
+
+        for i, det in enumerate(page_data['detections'], 1):
+            # Extract region as PNG
+            png_bytes = extract_region_as_png_from_bbox(page, det['bbox'], extraction_dpi)
+
+            # Save to file
+            filename = f"{det['type']}_{i}.png"
+            filepath = page_dir / filename
+            filepath.write_bytes(png_bytes)
+
+            # Get image dimensions
+            img = Image.open(io.BytesIO(png_bytes))
+
+            # Track extraction
+            extracted.append({
+                'page': page_num,
+                'index': i,
+                'type': det['type'],
+                'bbox': det['bbox'],
+                'confidence': det['confidence'],
+                'file': str(filepath.relative_to(base_dir)),
+                'size_bytes': len(png_bytes),
+                'dimensions': {
+                    'width': img.width,
+                    'height': img.height
+                }
+            })
+
+            print(f"  Extracted: {filepath.relative_to(base_dir)} ({img.width}x{img.height})")
+
+    doc.close()
+
+    # Create manifest
+    manifest = {
+        'pdf_path': str(Path(pdf_path).absolute()),
+        'detection_json': str(Path(json_path).absolute()),
+        'extraction_dpi': extraction_dpi,
+        'total_figures': len([e for e in extracted if e['type'] == 'figure']),
+        'total_tables': len([e for e in extracted if e['type'] == 'table']),
+        'extractions': extracted
+    }
+
+    # Save manifest
+    manifest_path = base_dir / 'manifest.json'
+    with open(manifest_path, 'w') as f:
+        json.dump(manifest, f, indent=2)
+
+    print(f"\nManifest saved to: {manifest_path}")
+
+    return manifest
 
 
 class ExtractionPipeline:
@@ -361,44 +501,86 @@ def extract_graphics_from_pdf(pdf_path: str,
 
 
 if __name__ == "__main__":
-    import sys
-    
-    if len(sys.argv) < 2:
-        print("Usage: python extraction_pipeline.py <pdf_path> [output_dir]")
-        print("Example: python extraction_pipeline.py paper.pdf ./output")
-        sys.exit(1)
-    
-    pdf_path = sys.argv[1]
-    output_dir = sys.argv[2] if len(sys.argv) > 2 else "./output"
-    
-    print("=" * 80)
+    parser = argparse.ArgumentParser(
+        description="Extract figures and tables from PDFs using ML detection",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  # Two-step workflow (use pre-computed detections)
+  python ml_detector.py paper.pdf
+  python extraction_pipeline.py paper.pdf --json paper_detections.json
+
+  # One-step workflow (runs detection automatically)
+  python extraction_pipeline.py paper.pdf
+
+  # Custom output directory and DPI
+  python extraction_pipeline.py paper.pdf --json detections.json --output ./figures --dpi 400
+        """
+    )
+    parser.add_argument('pdf_path', help='Path to PDF file')
+    parser.add_argument('--json', '-j', dest='json_path',
+                        help='Detection JSON from ml_detector.py (skips ML detection)')
+    parser.add_argument('--output', '-o', default='./output',
+                        help='Output directory (default: ./output)')
+    parser.add_argument('--dpi', type=int, default=300,
+                        help='Extraction DPI for output images (default: 300)')
+
+    args = parser.parse_args()
+
+    print("=" * 60)
     print("PDF Graphics Extraction Pipeline")
-    print("=" * 80)
-    
+    print("=" * 60)
+
     try:
-        result = extract_graphics_from_pdf(
-            pdf_path=pdf_path,
-            output_dir=output_dir
-        )
-        
-        print("\n" + "=" * 80)
-        print("EXTRACTION COMPLETE")
-        print("=" * 80)
-        print(f"Total graphics extracted: {len(result['graphics'])}")
-        print(f"Output directory: {output_dir}")
-        
-        # Summary by type
-        type_counts = {}
-        for graphic in result['graphics']:
-            gtype = graphic['type']
-            type_counts[gtype] = type_counts.get(gtype, 0) + 1
-        
-        print("\nBreakdown by type:")
-        for gtype, count in type_counts.items():
-            print(f"  {gtype}: {count}")
-    
+        if args.json_path:
+            # Use pre-computed detection JSON
+            result = extract_figures_from_json(
+                pdf_path=args.pdf_path,
+                json_path=args.json_path,
+                output_dir=args.output,
+                extraction_dpi=args.dpi
+            )
+
+            print("\n" + "=" * 60)
+            print("EXTRACTION COMPLETE")
+            print("=" * 60)
+            print(f"Total figures: {result['total_figures']}")
+            print(f"Total tables: {result['total_tables']}")
+            print(f"Output directory: {args.output}/{Path(args.pdf_path).stem}")
+
+        else:
+            # Run detection first, then extract
+            from ml_detector import analyze_pdf
+
+            # Generate detection JSON
+            json_path = str(Path(args.pdf_path).with_suffix('')) + '_detections.json'
+            print(f"No detection JSON provided. Running ML detection first...")
+            print(f"Detection results will be saved to: {json_path}\n")
+
+            analyze_pdf(args.pdf_path, json_path)
+
+            # Now extract using the detection JSON
+            print("\n" + "-" * 60)
+            print("Starting extraction phase...")
+            print("-" * 60 + "\n")
+
+            result = extract_figures_from_json(
+                pdf_path=args.pdf_path,
+                json_path=json_path,
+                output_dir=args.output,
+                extraction_dpi=args.dpi
+            )
+
+            print("\n" + "=" * 60)
+            print("EXTRACTION COMPLETE")
+            print("=" * 60)
+            print(f"Total figures: {result['total_figures']}")
+            print(f"Total tables: {result['total_tables']}")
+            print(f"Detection JSON: {json_path}")
+            print(f"Output directory: {args.output}/{Path(args.pdf_path).stem}")
+
     except Exception as e:
         print(f"\nError: {e}")
         import traceback
         traceback.print_exc()
-        sys.exit(1)
+        exit(1)
