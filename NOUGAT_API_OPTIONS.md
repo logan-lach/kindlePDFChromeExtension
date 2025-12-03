@@ -20,7 +20,7 @@ Since Nougat requires GPU and is resource-intensive, here are the best options f
   # Already implemented in nougat_api_client.py!
   # Just set in .env:
   NOUGAT_API_PROVIDER=huggingface
-  REDACTED=your_token_here
+  HUGGINGFACE_API_TOKEN=your_token_here
   ```
 - **Get token**: https://huggingface.co/settings/tokens
 
@@ -150,7 +150,7 @@ Since Nougat requires GPU and is resource-intensive, here are the best options f
 2. Add to `.env`:
    ```bash
    NOUGAT_API_PROVIDER=huggingface
-   REDACTED=hf_your_token_here
+   HUGGINGFACE_API_TOKEN=hf_your_token_here
    ```
 
 3. Install lightweight dependencies:

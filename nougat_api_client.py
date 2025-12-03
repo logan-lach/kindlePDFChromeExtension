@@ -39,11 +39,11 @@ def _process_with_huggingface(pdf_path: str) -> Dict:
     Free tier available, no local installation needed.
     """
     api_url = "https://api-inference.huggingface.co/models/facebook/nougat-base"
-    hf_token = os.getenv('REDACTED')
+    hf_token = os.getenv('HUGGINGFACE_API_TOKEN')
     
     if not hf_token:
         raise ValueError(
-            "REDACTED not found. Get one free at https://huggingface.co/settings/tokens"
+            "HUGGINGFACE_API_TOKEN not found. Get one free at https://huggingface.co/settings/tokens"
         )
     
     headers = {"Authorization": f"Bearer {hf_token}"}
@@ -197,7 +197,7 @@ def process_pdf_with_nougat(pdf_path: str, output_dir: Optional[str] = None, mod
         except ImportError:
             raise RuntimeError(
                 "Both API and local Nougat failed. "
-                "Set REDACTED or REPLICATE_API_TOKEN in .env"
+                "Set HUGGINGFACE_API_TOKEN or REPLICATE_API_TOKEN in .env"
             )
 
 
@@ -207,7 +207,7 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage: python nougat_api_client.py <pdf_path>")
         print("\nSupported API providers (set NOUGAT_API_PROVIDER in .env):")
-        print("  - huggingface (free, requires REDACTED)")
+        print("  - huggingface (free, requires HUGGINGFACE_API_TOKEN)")
         print("  - replicate (paid, requires REPLICATE_API_TOKEN)")
         print("  - custom (requires NOUGAT_API_URL)")
         sys.exit(1)

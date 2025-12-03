@@ -13,7 +13,7 @@ Add these lines to `/Users/loganlach/repo/kindlePDF_Project/.env`:
 ```bash
 # Nougat API Configuration
 NOUGAT_API_PROVIDER=huggingface
-REDACTED=hf_your_token_here
+HUGGINGFACE_API_TOKEN=hf_your_token_here
 ```
 
 Replace `hf_your_token_here` with your actual token.
