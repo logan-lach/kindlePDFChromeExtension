@@ -12,8 +12,8 @@ import io
 import fitz  # PyMuPDF
 from PIL import Image as PILImage
 
-# Import Nougat pipeline modules
-import nougat_processor
+# Import Nougat pipeline modules (commented out - not needed for PyMuPDF extraction)
+# import nougat_processor
 import claude_formatter
 import figure_matcher
 

@@ -38,7 +38,13 @@ def _process_with_huggingface(pdf_path: str) -> Dict:
     Use Hugging Face Inference API for Nougat.
     Free tier available, no local installation needed.
     """
-    api_url = "https://api-inference.huggingface.co/models/facebook/nougat-base"
+    import fitz  # PyMuPDF
+    import io
+    from PIL import Image
+    import requests
+    import base64
+
+    api_url = "https://router.huggingface.co/hf-inference/models/facebook/nougat-small"
     hf_token = os.getenv('HUGGINGFACE_API_TOKEN')
     
     if not hf_token:
@@ -46,33 +52,60 @@ def _process_with_huggingface(pdf_path: str) -> Dict:
             "HUGGINGFACE_API_TOKEN not found. Get one free at https://huggingface.co/settings/tokens"
         )
     
-    headers = {"Authorization": f"Bearer {hf_token}"}
+    headers = {
+        "Authorization": f"Bearer {hf_token}"
+    }
+
+    # Open PDF with PyMuPDF
+    doc = fitz.open(pdf_path)
+    full_markdown = ""
     
-    with open(pdf_path, "rb") as f:
-        pdf_bytes = f.read()
+    print(f"Processing {len(doc)} pages with Hugging Face API (nougat-small)...")
     
-    print(f"Sending PDF to Hugging Face Nougat API...")
-    response = requests.post(api_url, headers=headers, data=pdf_bytes, timeout=300)
-    
-    if response.status_code == 503:
-        # Model is loading, wait and retry
-        print("Model loading, waiting 20 seconds...")
-        import time
-        time.sleep(20)
-        response = requests.post(api_url, headers=headers, data=pdf_bytes, timeout=300)
-    
-    response.raise_for_status()
-    
-    # Hugging Face returns the markdown text directly
-    markdown_text = response.json()[0]['generated_text'] if isinstance(response.json(), list) else response.json()['generated_text']
-    
-    # Parse markdown to extract figures (simplified - just look for image references)
-    figures = _extract_figures_from_markdown(markdown_text)
+    for page_num, page in enumerate(doc):
+        print(f"  - Page {page_num + 1}/{len(doc)}...")
+        
+        # Render page to image
+        pix = page.get_pixmap(dpi=96)
+        img_bytes = pix.tobytes("png")
+        img_base64 = base64.b64encode(img_bytes).decode('utf-8')
+        
+        try:
+            # Send to API as JSON
+            payload = {"inputs": img_base64}
+            response = requests.post(
+                api_url, 
+                headers=headers, 
+                json=payload, 
+                timeout=120
+            )
+            
+            if response.status_code != 200:
+                print(f"    API Error on page {page_num+1}: {response.status_code} - {response.text}")
+                response.raise_for_status()
+                
+            # Result is a list of dicts or dict
+            result = response.json()
+            if isinstance(result, list):
+                text = result[0].get('generated_text', '')
+            else:
+                text = result.get('generated_text', '')
+                
+            full_markdown += text + "\n\n"
+            
+        except Exception as e:
+            print(f"    Error on page {page_num+1}: {e}")
+            # Continue to next page or raise?
+            # For now, let's raise to see the error
+            raise
+
+    # Parse markdown to extract figures
+    figures = _extract_figures_from_markdown(full_markdown)
     
     return {
-        'text': markdown_text,
+        'text': full_markdown,
         'figures': figures,
-        'mmd_path': None  # API doesn't save to file
+        'mmd_path': None
     }
 
 
@@ -111,25 +144,96 @@ def _process_with_replicate(pdf_path: str) -> Dict:
 
 def _process_with_custom_api(pdf_path: str) -> Dict:
     """
-    Use custom hosted Nougat API endpoint.
+    Use custom hosted Nougat API endpoint (e.g., Modal deployment).
     Set NOUGAT_API_URL in .env
+    
+    Handles Modal's JSON format:
+    - Request: {"pdf": "base64_encoded_bytes"}
+    - Response: {"success": true, "markdown": "...", "figures": [...]}
     """
+    import base64
+    import time
+    
     api_url = os.getenv('NOUGAT_API_URL')
     if not api_url:
         raise ValueError("NOUGAT_API_URL not set in .env file")
     
+    # Read and encode PDF
     with open(pdf_path, "rb") as f:
-        files = {'file': f}
-        response = requests.post(api_url, files=files, timeout=300)
+        pdf_bytes = f.read()
     
-    response.raise_for_status()
-    result = response.json()
+    pdf_base64 = base64.b64encode(pdf_bytes).decode('utf-8')
     
-    return {
-        'text': result.get('text', result.get('markdown', '')),
-        'figures': result.get('figures', []),
-        'mmd_path': None
-    }
+    print(f"Sending PDF to custom Nougat API ({api_url})...")
+    print(f"PDF size: {len(pdf_bytes)} bytes")
+    
+    # Prepare request
+    payload = {"pdf": pdf_base64}
+    headers = {"Content-Type": "application/json"}
+    
+    # Retry logic for cold starts
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            response = requests.post(
+                api_url,
+                json=payload,
+                headers=headers,
+                timeout=600  # 10 minute timeout for processing
+            )
+            
+            response.raise_for_status()
+            result = response.json()
+            
+            # Check if processing was successful
+            if not result.get('success', False):
+                error_msg = result.get('error', 'Unknown error')
+                raise RuntimeError(f"API returned error: {error_msg}")
+            
+            # Extract data
+            markdown_text = result.get('markdown', '')
+            figures = result.get('figures', [])
+            processing_time = result.get('processing_time', 0)
+            
+            print(f"✓ Successfully processed PDF in {processing_time:.2f}s")
+            print(f"  - Markdown length: {len(markdown_text)} chars")
+            print(f"  - Figures found: {len(figures)}")
+            
+            return {
+                'text': markdown_text,
+                'figures': figures,
+                'mmd_path': None,
+                'processing_time': processing_time,
+                'stats': result.get('stats', {})
+            }
+            
+        except requests.exceptions.Timeout:
+            if attempt < max_retries - 1:
+                wait_time = 10 * (attempt + 1)
+                print(f"Request timed out, retrying in {wait_time}s... (attempt {attempt + 1}/{max_retries})")
+                time.sleep(wait_time)
+            else:
+                raise RuntimeError("API request timed out after multiple retries")
+        
+        except requests.exceptions.HTTPError as e:
+            if e.response.status_code == 503 and attempt < max_retries - 1:
+                # Service unavailable (cold start), retry
+                wait_time = 15 * (attempt + 1)
+                print(f"API cold start detected, waiting {wait_time}s... (attempt {attempt + 1}/{max_retries})")
+                time.sleep(wait_time)
+            else:
+                raise RuntimeError(f"API request failed: {e.response.status_code} - {e.response.text}")
+        
+        except Exception as e:
+            if attempt < max_retries - 1:
+                wait_time = 10 * (attempt + 1)
+                print(f"Error: {str(e)}, retrying in {wait_time}s... (attempt {attempt + 1}/{max_retries})")
+                time.sleep(wait_time)
+            else:
+                raise
+    
+    raise RuntimeError("Failed to process PDF after multiple retries")
+
 
 
 def _extract_figures_from_markdown(markdown: str) -> List[Dict]:

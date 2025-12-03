@@ -145,6 +145,9 @@ def extract_figures_from_json(pdf_path: str,
         'extraction_dpi': extraction_dpi,
         'total_figures': len([e for e in extracted if e['type'] == 'figure']),
         'total_tables': len([e for e in extracted if e['type'] == 'table']),
+        'total_equations': len([e for e in extracted if e['type'] == 'equation']),
+        'total_titles': len([e for e in extracted if e['type'] == 'title']),
+        'total_lists': len([e for e in extracted if e['type'] == 'list']),
         'extractions': extracted
     }
 
@@ -546,6 +549,9 @@ Examples:
             print("=" * 60)
             print(f"Total figures: {result['total_figures']}")
             print(f"Total tables: {result['total_tables']}")
+            print(f"Total equations: {result.get('total_equations', 0)}")
+            print(f"Total titles: {result.get('total_titles', 0)}")
+            print(f"Total lists: {result.get('total_lists', 0)}")
             print(f"Output directory: {args.output}/{Path(args.pdf_path).stem}")
 
         else:
@@ -576,6 +582,9 @@ Examples:
             print("=" * 60)
             print(f"Total figures: {result['total_figures']}")
             print(f"Total tables: {result['total_tables']}")
+            print(f"Total equations: {result.get('total_equations', 0)}")
+            print(f"Total titles: {result.get('total_titles', 0)}")
+            print(f"Total lists: {result.get('total_lists', 0)}")
             print(f"Detection JSON: {json_path}")
             print(f"Output directory: {args.output}/{Path(args.pdf_path).stem}")
 
